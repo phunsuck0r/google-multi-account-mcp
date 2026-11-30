@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2
+
+### Changed
+- Message bodies are returned up to 200,000 characters (was 20,000). Long emails, such as order updates full of rewritten tracking links, were being cut off part-way. `bodyTruncated` still flags anything longer.
+
 ## 1.2.1
 
 ### Fixed
