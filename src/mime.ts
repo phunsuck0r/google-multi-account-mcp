@@ -51,7 +51,8 @@ export function attachments(payload: Part | undefined) {
   return out;
 }
 
-const MAX_BODY = 20000;
+// Per message. Long enough for mail padded with rewritten tracking links; bodyTruncated flags anything cut.
+export const MAX_BODY = 200_000;
 
 export function summarise(m: gmail_v1.Schema$Message, includeBody: boolean) {
   const base = {

@@ -2,7 +2,7 @@ import "./env.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-const { buildMime, htmlToText, summarise, unwrap } = await import("../src/mime.js");
+const { buildMime, htmlToText, summarise, unwrap, MAX_BODY } = await import("../src/mime.js");
 const { cleanDescription } = await import("../src/tools/calendar.js");
 const { encrypt, decrypt } = await import("../src/crypto.js");
 
@@ -98,4 +98,14 @@ test("unwrap reflows hard-wrapped paragraphs but keeps short lines and quotes", 
   );
   const flowing = "A paragraph already written as one long line, well past eighty characters, should be left exactly as it is.\n\nSecond.";
   assert.equal(unwrap(flowing), flowing);
+});
+
+test("summarise returns long bodies whole and flags only those past the cap", () => {
+  const msg = (n: number) => ({ id: "1", payload: { mimeType: "text/plain", body: { data: Buffer.from("x".repeat(n)).toString("base64url") } } });
+  const long = summarise(msg(150_000), true) as any;
+  assert.equal(long.body.length, 150_000);
+  assert.equal(long.bodyTruncated, undefined);
+  const over = summarise(msg(MAX_BODY + 1), true) as any;
+  assert.equal(over.body.length, MAX_BODY);
+  assert.equal(over.bodyTruncated, true);
 });
