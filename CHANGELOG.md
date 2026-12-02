@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.3
+
+### Fixed
+- `gmail_get_attachment` no longer returns Office files (xlsx, pptx, docx) as UTF-8 text, which corrupted them. Their MIME types contain "xml" and matched a loose text check; they now come back as binary like any other file.
+
 ## 1.2.2
 
 ### Changed

@@ -2,7 +2,7 @@ import "./env.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-const { buildMime, htmlToText, summarise, unwrap, MAX_BODY } = await import("../src/mime.js");
+const { buildMime, htmlToText, summarise, unwrap, MAX_BODY, isTextMime } = await import("../src/mime.js");
 const { cleanDescription } = await import("../src/tools/calendar.js");
 const { encrypt, decrypt } = await import("../src/crypto.js");
 
@@ -108,4 +108,18 @@ test("summarise returns long bodies whole and flags only those past the cap", ()
   const over = summarise(msg(MAX_BODY + 1), true) as any;
   assert.equal(over.body.length, MAX_BODY);
   assert.equal(over.bodyTruncated, true);
+});
+
+test("isTextMime treats Office files as binary, not text", () => {
+  for (const t of ["text/plain", "text/csv; charset=utf-8", "application/json", "application/xml", "image/svg+xml", "application/ld+json", "text/markdown"]) {
+    assert.equal(isTextMime(t), true, t);
+  }
+  for (const t of [
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/pdf", "application/zip", "application/octet-stream", "image/png",
+  ]) {
+    assert.equal(isTextMime(t), false, t);
+  }
 });

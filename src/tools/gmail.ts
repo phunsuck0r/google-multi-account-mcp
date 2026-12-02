@@ -4,7 +4,7 @@ import type { gmail_v1 } from "googleapis";
 import { fanOut, gmailFor, resolve, resolveOne, type Account } from "../accounts.js";
 import { audit } from "../db.js";
 import { config } from "../config.js";
-import { attachments, bodies, buildMime, escapeHtml, header, htmlToText, summarise, unwrap, type OutAttachment } from "../mime.js";
+import { attachments, bodies, buildMime, escapeHtml, header, htmlToText, isTextMime, summarise, unwrap, type OutAttachment } from "../mime.js";
 import { accountArg, accountOrAllArg, emailList, ok, safe } from "./util.js";
 import { createUpload, getUpload, MAX_UPLOAD_BYTES } from "../uploads.js";
 
@@ -204,7 +204,7 @@ export function registerGmailTools(server: McpServer) {
       const data = (await gmail.users.messages.attachments.get({ userId: "me", messageId: message_id, id: attachment_id })).data.data ?? "";
       const buf = Buffer.from(data, "base64url");
       const mt = mime_type ?? "application/octet-stream";
-      if (/^text\/|json|xml|csv/.test(mt)) return ok(buf.toString("utf8"));
+      if (isTextMime(mt)) return ok(buf.toString("utf8"));
       if (/^image\//.test(mt)) return { content: [{ type: "image", data: buf.toString("base64"), mimeType: mt }] };
       return {
         content: [{ type: "resource", resource: { uri: `attachment://${a.label}/${message_id}/${encodeURIComponent(filename ?? attachment_id)}`, mimeType: mt, blob: buf.toString("base64") } }],
