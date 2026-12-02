@@ -147,4 +147,11 @@ export function unwrap(text: string): string {
   return out.join("\n");
 }
 
+/**
+ * Whether an attachment can be returned as UTF-8 text. Matches the type exactly: Office files
+ * (…officedocument.spreadsheetml.sheet and friends) contain "xml" in their name but are zip archives.
+ */
+export const isTextMime = (mimeType: string) =>
+  /^(text\/.+|application\/(json|xml|csv|x-ndjson|javascript|x-yaml|yaml)|[\w.-]+\/[\w.-]+\+(json|xml))$/i.test(mimeType.split(";")[0].trim());
+
 export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
