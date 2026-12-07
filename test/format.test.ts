@@ -123,3 +123,23 @@ test("isTextMime treats Office files as binary, not text", () => {
     assert.equal(isTextMime(t), false, t);
   }
 });
+
+test("officeText extracts Word, Excel and PowerPoint text, recognising them by content", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { officeText } = await import("../src/office.js");
+  const fx = (f: string) => readFileSync(new URL(`./fixtures/${f}`, import.meta.url));
+
+  const docx = officeText(fx("sample.docx"), "application/octet-stream");
+  assert.equal(docx?.kind, "docx");
+  assert.equal(docx?.text, "Test Agreement\nClause 1: fees are £908 & VAT.\nParty | Role\nAcme Ltd | Employer");
+
+  const xlsx = officeText(fx("sample.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  assert.equal(xlsx?.text, "## Sheet: Orders & Co\nItem\tQty\tPrice\nWidget <A>\t3\t9.5\nGadget\t\t\t\tfar right\n\n## Sheet: Notes\nSecond sheet");
+
+  const pptx = officeText(fx("sample.pptx"), "application/octet-stream", "deck.pptx");
+  assert.equal(pptx?.text, "## Slide 1\nQuarterly review\nRevenue up & costs down\n\n## Slide 2\nNext steps\nHire two engineers");
+
+  assert.equal(officeText(Buffer.from("%PDF-1.7"), "application/pdf", "x.pdf"), undefined);
+  assert.equal(officeText(Buffer.from("PK\x03\x04junk", "binary"), "application/zip"), undefined, "non-Office zip is left alone");
+  assert.throws(() => officeText(Buffer.from("not a zip"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), /Not a valid Office file/);
+});

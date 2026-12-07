@@ -147,6 +147,7 @@ Notes:
 - To attach a file, call `gmail_create_upload`, PUT the bytes to the returned link (`curl -T <file> <upload_url>`), then pass `{ upload_id }` in `attachments` of `gmail_create_draft`, `gmail_update_draft` or `gmail_reply`. The link takes one upload, needs no token (the unguessable URL is the credential) and expires with the file after 30 minutes. The client's shell must be able to reach your host; sandboxed clients may need it on their network allowlist.
 - `content_base64` still works but the model has to type the file out, so it only suits files of a few KB. `attach_from` re-uses attachments from an existing message.
 - `gmail_update_draft` replaces the whole draft, so pass attachments again to keep them (`attach_from` with the draft's `messageId` works).
+- `gmail_get_attachment` returns text files as text, images as images, and .docx / .xlsx / .pptx as extracted text (no formatting, images or formulas; `raw: true` for the original file). Other files, PDFs included, come back as an embedded base64 resource, which not every client can open.
 - Messages are limited to Gmail's 25 MB.
 
 ## Troubleshooting
