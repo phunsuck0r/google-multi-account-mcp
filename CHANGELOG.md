@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+- `gmail_get_attachment` returns Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) as extracted text, so clients that can't open a binary resource (the Claude app) can read them. Spreadsheets come back sheet by sheet, tab-separated; slides in order; Word tables one row per line. Files sent as `application/octet-stream` are recognised from their contents. `raw: true` returns the original file.
+
+### Fixed
+- `gmail_get_attachment` falls back to the message's only attachment when Gmail returns a different attachment ID, so the filename and type are no longer lost.
+
 ## 1.2.3
 
 ### Fixed

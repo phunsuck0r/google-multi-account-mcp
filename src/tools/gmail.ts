@@ -7,6 +7,7 @@ import { config } from "../config.js";
 import { attachments, bodies, buildMime, escapeHtml, header, htmlToText, isTextMime, summarise, unwrap, type OutAttachment } from "../mime.js";
 import { accountArg, accountOrAllArg, emailList, ok, safe } from "./util.js";
 import { createUpload, getUpload, MAX_UPLOAD_BYTES } from "../uploads.js";
+import { officeText } from "../office.js";
 
 const RO = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
@@ -182,22 +183,26 @@ export function registerGmailTools(server: McpServer) {
     "gmail_get_attachment",
     {
       title: "Get Gmail attachment",
-      description: "Fetch an attachment. Text-like files are returned as text, images as images, other files as an embedded base64 resource.",
+      description:
+        "Fetch an attachment. Text files are returned as text, images as images, and Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) as their extracted text. Other files come back as an embedded base64 resource.",
       inputSchema: {
         account: accountArg,
         message_id: z.string(),
         attachment_id: z.string(),
         filename: z.string().optional(),
         mime_type: z.string().optional(),
+        raw: z.boolean().default(false).describe("Return Word/Excel/PowerPoint files as the original file instead of extracted text"),
       },
       annotations: RO,
     },
-    safe(async ({ account, message_id, attachment_id, filename, mime_type }) => {
+    safe(async ({ account, message_id, attachment_id, filename, mime_type, raw }) => {
       const a = await resolveOne(account);
       const gmail = await gmailFor(a.label);
       if (!mime_type || !filename) {
         const m = (await gmail.users.messages.get({ userId: "me", id: message_id, format: "full" })).data;
-        const meta = attachments(m.payload).find((x) => x.attachmentId === attachment_id);
+        // Gmail can hand out a different attachment ID on each fetch, so fall back to the only attachment.
+        const all = attachments(m.payload);
+        const meta = all.find((x) => x.attachmentId === attachment_id) ?? (all.length === 1 ? all[0] : undefined);
         mime_type ??= meta?.mimeType;
         filename ??= meta?.filename;
       }
@@ -206,6 +211,10 @@ export function registerGmailTools(server: McpServer) {
       const mt = mime_type ?? "application/octet-stream";
       if (isTextMime(mt)) return ok(buf.toString("utf8"));
       if (/^image\//.test(mt)) return { content: [{ type: "image", data: buf.toString("base64"), mimeType: mt }] };
+      const office = raw ? undefined : officeText(buf, mt, filename);
+      if (office) {
+        return ok(`${filename ?? "Attachment"} (.${office.kind}, ${buf.length} bytes). Extracted text only: formatting, images, charts and formulas are not included. Pass raw: true for the original file.\n\n${office.text}`);
+      }
       return {
         content: [{ type: "resource", resource: { uri: `attachment://${a.label}/${message_id}/${encodeURIComponent(filename ?? attachment_id)}`, mimeType: mt, blob: buf.toString("base64") } }],
       };
