@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+- `hold: true` on `gmail_create_draft`, `gmail_update_draft`, `gmail_reply` and `gmail_forward`: `gmail_send_draft` refuses a held draft, so only a person can send it from Gmail. Draft tools also return `webLink`, which opens the draft in Gmail.
+- `gmail_get_attachment` returns PDFs as extracted text, page by page. Scanned PDFs with no text layer still come back as the original file, with a note. `raw: true` returns the original.
+- Attach by URL: `attachments[].url` on the draft tools. The server fetches the file itself, so the bytes never pass through the client. Optional `sha256` is checked. Draft tools now report each attachment's name, size, SHA-256 and source.
+- `gmail_export_attachments` and `gmail_export_message`: copy attachments, or the whole message as .eml, straight to upload URLs (PUT), server to server.
+- `FILE_TRANSFER_HOSTS`: the only hosts attach-by-URL and export may reach (exact host, https, no redirects). Empty disables them.
+- `send_to_allowlist`: send a new plain-text email immediately, only to `FORWARD_ALLOWLIST` addresses, with optional `X-` headers.
+- Search and read results include `auth` (`from_address`, `spf`, `dkim`, `dmarc`), taken only from Gmail's own Authentication-Results header, so a reply's sender can be verified.
+- Attachment lists mark inline parts (`inline: true`), usually signature images.
+
+### Changed
+- Draft tools return `attachments` as objects (`filename`, `size_bytes`, `sha256`, `source`) rather than a list of names.
+
 ## 1.3.0
 
 ### Added

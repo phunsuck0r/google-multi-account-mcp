@@ -26,6 +26,9 @@ export const config = {
   encryptionKey: createHash("sha256").update(encryptionSecret).digest(),
   // Addresses forward_to_allowlist may send to without a draft step. Empty disables the tool.
   forwardAllowlist: list(process.env.FORWARD_ALLOWLIST),
+  // Hosts the server may fetch attachments from (attachments[].url) and export files to. Exact
+  // host names, https only. Empty disables both.
+  fileTransferHosts: list(process.env.FILE_TRANSFER_HOSTS),
   // Hosts allowed as OAuth redirect targets for dynamically registered clients.
   // localhost covers desktop MCP clients such as Claude Code, which receive the code on the user's own machine.
   allowedRedirectHosts: list(process.env.ALLOWED_REDIRECT_HOSTS ?? "claude.ai,claude.com,localhost,127.0.0.1"),
