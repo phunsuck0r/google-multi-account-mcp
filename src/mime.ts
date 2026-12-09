@@ -42,16 +42,38 @@ export function htmlToText(html: string) {
 }
 
 export function attachments(payload: Part | undefined) {
-  const out: { filename: string; mimeType: string; size: number; attachmentId: string }[] = [];
+  const out: { filename: string; mimeType: string; size: number; attachmentId: string; inline?: true }[] = [];
   walk(payload, (p) => {
     if (p.filename && p.body?.attachmentId) {
-      out.push({ filename: p.filename, mimeType: p.mimeType ?? "application/octet-stream", size: p.body.size ?? 0, attachmentId: p.body.attachmentId });
+      // Inline parts are usually signature logos embedded in the body, not real attachments.
+      const inline = /^\s*inline/i.test(header(p, "Content-Disposition"));
+      out.push({ filename: p.filename, mimeType: p.mimeType ?? "application/octet-stream", size: p.body.size ?? 0, attachmentId: p.body.attachmentId, ...(inline && { inline: true as const }) });
     }
   });
   return out;
 }
 
-const MAX_BODY = 20000;
+/**
+ * Sender verification from the receiving server's Authentication-Results header (RFC 8601).
+ * Only the header added by Gmail's own servers (mx.google.com) is trusted; any other copy could
+ * have been written by the sender. Undefined when Gmail added none (e.g. mail you sent yourself).
+ */
+export function authResults(m: gmail_v1.Schema$Message) {
+  const all = (m.payload?.headers ?? []).filter((h) => h.name?.toLowerCase() === "authentication-results").map((h) => h.value ?? "");
+  const ours = all.find((v) => /^\s*mx\.google\.com\s*;/i.test(v));
+  if (!ours) return undefined;
+  const result = (method: string) => new RegExp(`\\b${method}=(\\w+)`, "i").exec(ours)?.[1]?.toLowerCase() ?? "none";
+  const from = header(m, "From");
+  return {
+    from_address: (/<([^>]+)>/.exec(from)?.[1] ?? from).trim().toLowerCase(),
+    spf: result("spf"),
+    dkim: result("dkim"),
+    dmarc: result("dmarc"),
+  };
+}
+
+// Per message. Long enough for mail padded with rewritten tracking links; bodyTruncated flags anything cut.
+export const MAX_BODY = 200_000;
 
 export function summarise(m: gmail_v1.Schema$Message, includeBody: boolean) {
   const base = {
@@ -64,6 +86,7 @@ export function summarise(m: gmail_v1.Schema$Message, includeBody: boolean) {
     date: header(m, "Date"),
     labels: m.labelIds ?? [],
     snippet: m.snippet ?? "",
+    auth: authResults(m),
   };
   if (!includeBody) return base;
   const { text, html } = bodies(m.payload);
@@ -98,6 +121,8 @@ export function buildMime(o: {
   html?: string;
   inReplyTo?: string;
   references?: string;
+  /** Extra headers; names must start with X-. */
+  extraHeaders?: Record<string, string>;
   attachments?: OutAttachment[];
 }): string {
   const h: string[] = [];
@@ -108,6 +133,10 @@ export function buildMime(o: {
   h.push(`Subject: ${encWord(o.subject)}`);
   if (o.inReplyTo) h.push(`In-Reply-To: ${headerValue("In-Reply-To", o.inReplyTo)}`);
   if (o.references) h.push(`References: ${headerValue("References", o.references)}`);
+  for (const [k, v] of Object.entries(o.extraHeaders ?? {})) {
+    if (!/^X-[A-Za-z0-9-]+$/.test(k)) throw new Error(`Header ${k} is not allowed; only X- headers can be set`);
+    h.push(`${k}: ${headerValue(k, v)}`);
+  }
   h.push("MIME-Version: 1.0");
 
   const textPart = `Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(o.text).toString("base64"))}`;
@@ -128,5 +157,36 @@ export function buildMime(o: {
   }
   return `${h.join("\r\n")}\r\n${body}\r\n`;
 }
+
+/**
+ * Undo hard line wrapping in a body the client wrapped at ~70 columns, so paragraphs reflow
+ * in the reader's window instead of showing as a narrow column. A line is joined to the next
+ * only when the next line's first word would not have fitted, so short lines (greetings,
+ * signatures, lists, addresses) keep their breaks. Quoted lines are left alone.
+ */
+export function unwrap(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const width = Math.max(...lines.map((l) => l.length));
+  if (width > 80) return text; // not hard-wrapped
+  const out: string[] = [];
+  let joinNext = false;
+  lines.forEach((line, i) => {
+    if (joinNext) out[out.length - 1] += ` ${line.trimStart()}`;
+    else out.push(line);
+    const next = lines[i + 1] ?? "";
+    const firstWord = next.trimStart().split(/\s/)[0];
+    joinNext =
+      line.length >= 40 && Boolean(firstWord) && line.length + 1 + firstWord.length > width &&
+      !/^\s*>/.test(line) && !/^\s*(>|[-*•]\s|\d+[.)]\s)/.test(next);
+  });
+  return out.join("\n");
+}
+
+/**
+ * Whether an attachment can be returned as UTF-8 text. Matches the type exactly: Office files
+ * (…officedocument.spreadsheetml.sheet and friends) contain "xml" in their name but are zip archives.
+ */
+export const isTextMime = (mimeType: string) =>
+  /^(text\/.+|application\/(json|xml|csv|x-ndjson|javascript|x-yaml|yaml)|[\w.-]+\/[\w.-]+\+(json|xml))$/i.test(mimeType.split(";")[0].trim());
 
 export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

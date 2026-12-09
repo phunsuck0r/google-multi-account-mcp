@@ -24,6 +24,8 @@ services:
         sync: false
       - key: FORWARD_ALLOWLIST
         sync: false
+      - key: FILE_TRANSFER_HOSTS
+        sync: false
       - key: DEFAULT_TZ
         value: UTC
 

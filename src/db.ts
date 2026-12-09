@@ -63,6 +63,21 @@ export async function migrate() {
       account text,
       details jsonb
     );
+    -- Files uploaded to a one-time link for attaching to drafts. Short-lived.
+    create table if not exists uploads (
+      id text primary key,
+      filename text not null,
+      mime_type text not null,
+      data bytea, -- null until the PUT arrives
+      expires_at timestamptz not null
+    );
+    -- Drafts that gmail_send_draft must refuse to send (hold: true).
+    create table if not exists held_drafts (
+      account text not null,
+      draft_id text not null,
+      created_at timestamptz not null default now(),
+      primary key (account, draft_id)
+    );
   `);
 }
 
@@ -74,4 +89,5 @@ export async function sweep() {
   await q("delete from pending where expires_at < now()");
   await q("delete from auth_codes where expires_at < now()");
   await q("delete from tokens where expires_at < now()");
+  await q("delete from uploads where expires_at < now()");
 }
