@@ -19,5 +19,6 @@ Out of scope: misconfigured deployments (for example a leaked `ENCRYPTION_KEY` o
 - Keep `OWNER_EMAILS` to accounts you control.
 - Treat `ENCRYPTION_KEY`, `GOOGLE_CLIENT_SECRET` and the database as secrets.
 - Only add addresses you control to `FORWARD_ALLOWLIST`.
+- Only add hosts you control to `FILE_TRANSFER_HOSTS`; the server will fetch from and upload to them.
 - Review the `audit_log` tool periodically.
 - To cut off access quickly: remove the account with `remove_account`, or revoke the app at myaccount.google.com/connections.

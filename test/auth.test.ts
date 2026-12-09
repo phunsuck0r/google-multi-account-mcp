@@ -143,7 +143,7 @@ test("authorised client can list tools and use admin tools", async () => {
   assert.equal(init.result.serverInfo.name, "google-multi-account");
 
   const tools = (await mcp(tok.access_token, { jsonrpc: "2.0", id: 2, method: "tools/list" })).result.tools.map((t: any) => t.name);
-  for (const name of ["list_accounts", "add_account", "gmail_search", "gmail_send_draft", "calendar_list_events", "forward_to_allowlist"]) {
+  for (const name of ["list_accounts", "add_account", "gmail_search", "gmail_send_draft", "calendar_list_events", "forward_to_allowlist", "send_to_allowlist", "gmail_export_attachments", "gmail_export_message"]) {
     assert.ok(tools.includes(name), `missing tool ${name}`);
   }
 
@@ -205,5 +205,40 @@ test("draft tools accept upload_id attachments, including gmail_reply", async ()
   for (const name of ["gmail_create_draft", "gmail_update_draft", "gmail_reply"]) {
     assert.ok(props(name).attachments.items.properties.upload_id, `${name} takes upload_id`);
     assert.ok(props(name).attach_from, `${name} takes attach_from`);
+    assert.ok(props(name).attachments.items.properties.url, `${name} takes url`);
+    assert.ok(props(name).hold, `${name} takes hold`);
   }
+});
+
+test("send_to_allowlist refuses recipients off the allowlist and non-X- headers", async () => {
+  const { tok } = await fullLogin();
+  const call = (args: object, id: number) => mcp(tok.access_token, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "send_to_allowlist", arguments: args } });
+  const off = await call({ to: "someone@elsewhere.example", subject: "s", body: "b" }, 8);
+  assert.equal(off.result.isError, true);
+  assert.match(off.result.content[0].text, /not allowlisted/);
+  const hdr = await call({ to: "agent@example.org", subject: "s", body: "b", headers: { Bcc: "x@elsewhere.example" } }, 9);
+  assert.equal(hdr.result.isError, true);
+  assert.match(hdr.result.content[0].text, /only X- headers/);
+  const crlf = await call({ to: "agent@example.org", subject: "s", body: "b", headers: { "X-Ref": "a\r\nBcc: x@elsewhere.example" } }, 10);
+  assert.match(crlf.result.content[0].text, /line break/);
+});
+
+test("export tools refuse upload URLs off FILE_TRANSFER_HOSTS before touching Gmail", async () => {
+  const { tok } = await fullLogin();
+  const res = await mcp(tok.access_token, {
+    jsonrpc: "2.0", id: 11, method: "tools/call",
+    params: { name: "gmail_export_message", arguments: { message_id: "1", put_url: "https://elsewhere.example/upload" } },
+  });
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.content[0].text, /not in FILE_TRANSFER_HOSTS/);
+});
+
+test("held drafts are recorded per account and released on delete", async () => {
+  const { holdDraft, isHeld, releaseDraft } = await import("../src/holds.js");
+  await holdDraft("work", "d1");
+  await holdDraft("work", "d1");
+  assert.equal(await isHeld("work", "d1"), true);
+  assert.equal(await isHeld("home", "d1"), false);
+  await releaseDraft("work", "d1");
+  assert.equal(await isHeld("work", "d1"), false);
 });

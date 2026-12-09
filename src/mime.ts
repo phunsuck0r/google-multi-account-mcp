@@ -42,13 +42,34 @@ export function htmlToText(html: string) {
 }
 
 export function attachments(payload: Part | undefined) {
-  const out: { filename: string; mimeType: string; size: number; attachmentId: string }[] = [];
+  const out: { filename: string; mimeType: string; size: number; attachmentId: string; inline?: true }[] = [];
   walk(payload, (p) => {
     if (p.filename && p.body?.attachmentId) {
-      out.push({ filename: p.filename, mimeType: p.mimeType ?? "application/octet-stream", size: p.body.size ?? 0, attachmentId: p.body.attachmentId });
+      // Inline parts are usually signature logos embedded in the body, not real attachments.
+      const inline = /^\s*inline/i.test(header(p, "Content-Disposition"));
+      out.push({ filename: p.filename, mimeType: p.mimeType ?? "application/octet-stream", size: p.body.size ?? 0, attachmentId: p.body.attachmentId, ...(inline && { inline: true as const }) });
     }
   });
   return out;
+}
+
+/**
+ * Sender verification from the receiving server's Authentication-Results header (RFC 8601).
+ * Only the header added by Gmail's own servers (mx.google.com) is trusted; any other copy could
+ * have been written by the sender. Undefined when Gmail added none (e.g. mail you sent yourself).
+ */
+export function authResults(m: gmail_v1.Schema$Message) {
+  const all = (m.payload?.headers ?? []).filter((h) => h.name?.toLowerCase() === "authentication-results").map((h) => h.value ?? "");
+  const ours = all.find((v) => /^\s*mx\.google\.com\s*;/i.test(v));
+  if (!ours) return undefined;
+  const result = (method: string) => new RegExp(`\\b${method}=(\\w+)`, "i").exec(ours)?.[1]?.toLowerCase() ?? "none";
+  const from = header(m, "From");
+  return {
+    from_address: (/<([^>]+)>/.exec(from)?.[1] ?? from).trim().toLowerCase(),
+    spf: result("spf"),
+    dkim: result("dkim"),
+    dmarc: result("dmarc"),
+  };
 }
 
 // Per message. Long enough for mail padded with rewritten tracking links; bodyTruncated flags anything cut.
@@ -65,6 +86,7 @@ export function summarise(m: gmail_v1.Schema$Message, includeBody: boolean) {
     date: header(m, "Date"),
     labels: m.labelIds ?? [],
     snippet: m.snippet ?? "",
+    auth: authResults(m),
   };
   if (!includeBody) return base;
   const { text, html } = bodies(m.payload);
@@ -92,6 +114,8 @@ export function buildMime(o: {
   html?: string;
   inReplyTo?: string;
   references?: string;
+  /** Extra X- headers, already validated by the caller. */
+  extraHeaders?: Record<string, string>;
   attachments?: OutAttachment[];
 }): string {
   const h: string[] = [];
@@ -102,6 +126,7 @@ export function buildMime(o: {
   h.push(`Subject: ${encWord(o.subject)}`);
   if (o.inReplyTo) h.push(`In-Reply-To: ${o.inReplyTo}`);
   if (o.references) h.push(`References: ${o.references}`);
+  for (const [k, v] of Object.entries(o.extraHeaders ?? {})) h.push(`${k}: ${v}`);
   h.push("MIME-Version: 1.0");
 
   const textPart = `Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(o.text).toString("base64"))}`;

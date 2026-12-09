@@ -7,3 +7,4 @@ process.env.GOOGLE_CLIENT_SECRET = "test-secret";
 process.env.OWNER_EMAILS = "owner@example.com";
 process.env.ENCRYPTION_KEY = "test-encryption-key-that-is-long-enough-123";
 process.env.FORWARD_ALLOWLIST = "agent@example.org";
+process.env.FILE_TRANSFER_HOSTS = "files.example.com";

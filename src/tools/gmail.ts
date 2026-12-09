@@ -8,12 +8,21 @@ import { attachments, bodies, buildMime, escapeHtml, header, htmlToText, isTextM
 import { accountArg, accountOrAllArg, emailList, ok, safe } from "./util.js";
 import { createUpload, getUpload, MAX_UPLOAD_BYTES } from "../uploads.js";
 import { officeText } from "../office.js";
+import { isPdf, pdfText } from "../pdf.js";
+import { checkUrl, fetchFile, putFile, sha256, transferEnabled } from "../transfer.js";
+import { holdDraft, isHeld, releaseDraft } from "../holds.js";
 
 const RO = { readOnlyHint: true, openWorldHint: false } as const;
 const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
 const SENDS = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 
 const MAX_ATTACHMENT_BYTES = MAX_UPLOAD_BYTES;
+
+/** Link that opens a draft in Gmail's web UI, in the right account. */
+const draftLink = (email: string, messageId?: string | null) =>
+  messageId ? `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(email)}#drafts?compose=${messageId}` : undefined;
+
+const holdArg = z.boolean().optional().describe("Hold the draft: gmail_send_draft will refuse it, so only a person can send it from Gmail. Use for anything that must have human sign-off.");
 
 async function send(gmail: gmail_v1.Gmail, raw: string, threadId?: string) {
   const res = await gmail.users.messages.send({
@@ -61,9 +70,11 @@ async function fetchAttachments(gmail: gmail_v1.Gmail, messageId: string, messag
 
 const attachmentInput = z.object({
   upload_id: z.string().optional().describe("From gmail_create_upload, after the file has been PUT to its link. Use this for any real file."),
-  content_base64: z.string().optional().describe("Inline base64. Only for files of a few KB; give exactly one of upload_id or content_base64."),
-  filename: z.string().optional().describe("Required with content_base64; overrides the uploaded name with upload_id"),
+  url: z.string().optional().describe("https URL the server fetches the file from itself, so the bytes never pass through the client. Only hosts in the deployer's FILE_TRANSFER_HOSTS are accepted."),
+  content_base64: z.string().optional().describe("Inline base64. Only for files of a few KB; give exactly one of upload_id, url or content_base64."),
+  filename: z.string().optional().describe("Required with content_base64; overrides the uploaded or fetched name otherwise"),
   mime_type: z.string().optional(),
+  sha256: z.string().optional().describe("Expected SHA-256 (hex) of the file; the draft is refused if it differs"),
 });
 const attachFromInput = z.object({
   message_id: z.string().describe("Existing message in the same account"),
@@ -77,21 +88,39 @@ async function draftAttachments(
   from?: z.infer<typeof attachFromInput>,
 ) {
   const out: OutAttachment[] = [];
+  const sources: string[] = [];
   for (const a of uploaded) {
-    if (!a.upload_id === !a.content_base64) throw new Error("Each attachment needs exactly one of upload_id or content_base64");
+    if ([a.upload_id, a.url, a.content_base64].filter(Boolean).length !== 1) throw new Error("Each attachment needs exactly one of upload_id, url or content_base64");
+    let att: OutAttachment;
     if (a.upload_id) {
       const u = await getUpload(a.upload_id);
-      out.push({ filename: a.filename ?? u.filename, mimeType: a.mime_type ?? u.mimeType, data: u.data });
+      att = { filename: a.filename ?? u.filename, mimeType: a.mime_type ?? u.mimeType, data: u.data };
+      sources.push("upload");
+    } else if (a.url) {
+      const f = await fetchFile(a.url, MAX_ATTACHMENT_BYTES);
+      att = { filename: a.filename ?? f.filename, mimeType: a.mime_type ?? f.mimeType, data: f.data };
+      sources.push(new URL(a.url).hostname);
     } else {
       if (!a.filename) throw new Error("filename is required with content_base64");
-      out.push({ filename: a.filename, mimeType: a.mime_type ?? "application/octet-stream", data: Buffer.from(a.content_base64!, "base64") });
+      att = { filename: a.filename, mimeType: a.mime_type ?? "application/octet-stream", data: Buffer.from(a.content_base64!, "base64") };
+      sources.push("inline");
     }
+    if (a.sha256 && a.sha256.toLowerCase() !== sha256(att.data)) throw new Error(`SHA-256 mismatch for ${att.filename}`);
+    out.push(att);
   }
-  if (from) out.push(...(await fetchAttachments(gmail, from.message_id, undefined, from.attachments)));
+  if (from) {
+    const reused = await fetchAttachments(gmail, from.message_id, undefined, from.attachments);
+    out.push(...reused);
+    sources.push(...reused.map(() => `message ${from.message_id}`));
+  }
   const total = out.reduce((n, a) => n + a.data.length, 0);
   if (total > MAX_ATTACHMENT_BYTES) throw new Error("Attachments exceed Gmail's 25 MB message limit");
-  return out;
+  return out.map((a, i) => Object.assign(a, { source: sources[i] }));
 }
+
+/** What a draft tool reports back about its attachments, so a reviewer can check them. */
+const attachmentReport = (atts: (OutAttachment & { source?: string })[]) =>
+  atts.map((a) => ({ filename: a.filename, size_bytes: a.data.length, sha256: sha256(a.data), source: a.source }));
 
 /** Build a Gmail-style inline forward of a message, re-attaching its attachments. */
 async function buildForward(gmail: gmail_v1.Gmail, account: Account, messageId: string, to: string[], note?: string) {
@@ -140,7 +169,7 @@ export function registerGmailTools(server: McpServer) {
         const list = await gmail.users.messages.list({ userId: "me", q: query, maxResults: max_results, pageToken: accounts.length === 1 ? page_token : undefined });
         const msgs = await Promise.all(
           (list.data.messages ?? []).map(async (m) =>
-            summarise((await gmail.users.messages.get({ userId: "me", id: m.id!, format: "metadata", metadataHeaders: ["From", "To", "Cc", "Subject", "Date"] })).data, false),
+            summarise((await gmail.users.messages.get({ userId: "me", id: m.id!, format: "metadata", metadataHeaders: ["From", "To", "Cc", "Subject", "Date", "Authentication-Results"] })).data, false),
           ),
         );
         return { messages: msgs, nextPageToken: list.data.nextPageToken ?? undefined };
@@ -184,14 +213,14 @@ export function registerGmailTools(server: McpServer) {
     {
       title: "Get Gmail attachment",
       description:
-        "Fetch an attachment. Text files are returned as text, images as images, and Word, Excel and PowerPoint files (.docx, .xlsx, .pptx) as their extracted text. Other files come back as an embedded base64 resource.",
+        "Fetch an attachment. Text files are returned as text, images as images, and PDF, Word, Excel and PowerPoint files (.pdf, .docx, .xlsx, .pptx) as their extracted text. Other files, and scanned PDFs with no text layer, come back as an embedded base64 resource.",
       inputSchema: {
         account: accountArg,
         message_id: z.string(),
         attachment_id: z.string(),
         filename: z.string().optional(),
         mime_type: z.string().optional(),
-        raw: z.boolean().default(false).describe("Return Word/Excel/PowerPoint files as the original file instead of extracted text"),
+        raw: z.boolean().default(false).describe("Return PDF/Word/Excel/PowerPoint files as the original file instead of extracted text"),
       },
       annotations: RO,
     },
@@ -215,8 +244,19 @@ export function registerGmailTools(server: McpServer) {
       if (office) {
         return ok(`${filename ?? "Attachment"} (.${office.kind}, ${buf.length} bytes). Extracted text only: formatting, images, charts and formulas are not included. Pass raw: true for the original file.\n\n${office.text}`);
       }
+      let note: string | undefined;
+      if (!raw && isPdf(buf, mt, filename)) {
+        const pdf = await pdfText(buf).catch(() => undefined);
+        if (pdf?.text) {
+          return ok(`${filename ?? "Attachment"} (PDF, ${pdf.pages} pages, ${buf.length} bytes). Extracted text only: layout, images and scanned pages are not included. Pass raw: true for the original file.\n\n${pdf.text}`);
+        }
+        note = pdf ? "This PDF has no text layer (probably scanned), so the original file is returned." : "The PDF text could not be read, so the original file is returned.";
+      }
       return {
-        content: [{ type: "resource", resource: { uri: `attachment://${a.label}/${message_id}/${encodeURIComponent(filename ?? attachment_id)}`, mimeType: mt, blob: buf.toString("base64") } }],
+        content: [
+          ...(note ? [{ type: "text" as const, text: note }] : []),
+          { type: "resource", resource: { uri: `attachment://${a.label}/${message_id}/${encodeURIComponent(filename ?? attachment_id)}`, mimeType: mt, blob: buf.toString("base64") } },
+        ],
       };
     }),
   );
@@ -361,21 +401,23 @@ export function registerGmailTools(server: McpServer) {
 
   server.registerTool(
     "gmail_create_draft",
-    { title: "Create Gmail draft", description: "Create a new draft. Send it with gmail_send_draft.", inputSchema: { account: accountArg, ...draftFields }, annotations: WRITE },
+    { title: "Create Gmail draft", description: "Create a new draft. Send it with gmail_send_draft.", inputSchema: { account: accountArg, ...draftFields, hold: holdArg }, annotations: WRITE },
     safe(async (args) => {
       const a = await resolveOne(args.account);
       const gmail = await gmailFor(a.label);
       const atts = await draftAttachments(gmail, args.attachments, args.attach_from);
       const raw = buildMime({ from: a.email, to: args.to, cc: args.cc, bcc: args.bcc, subject: args.subject, text: unwrap(args.body), html: args.html_body, attachments: atts });
       const d = await createDraft(gmail, raw);
-      await audit("gmail_create_draft", a.label, { draftId: d.id, to: args.to, subject: args.subject, attachments: atts.map((x) => x.filename) });
-      return ok({ account: a.label, draftId: d.id, messageId: d.message?.id, attachments: atts.map((x) => x.filename) });
+      if (args.hold) await holdDraft(a.label, d.id!);
+      const report = attachmentReport(atts);
+      await audit("gmail_create_draft", a.label, { draftId: d.id, to: args.to, subject: args.subject, hold: args.hold, attachments: report });
+      return ok({ account: a.label, draftId: d.id, messageId: d.message?.id, held: args.hold || undefined, webLink: draftLink(a.email, d.message?.id), attachments: report });
     }),
   );
 
   server.registerTool(
     "gmail_update_draft",
-    { title: "Update Gmail draft", description: "Replace a draft's content entirely, including attachments (pass them again to keep them).", inputSchema: { account: accountArg, draft_id: z.string(), ...draftFields }, annotations: WRITE },
+    { title: "Update Gmail draft", description: "Replace a draft's content entirely, including attachments (pass them again to keep them). A held draft stays held.", inputSchema: { account: accountArg, draft_id: z.string(), ...draftFields, hold: holdArg }, annotations: WRITE },
     safe(async (args) => {
       const a = await resolveOne(args.account);
       const gmail = await gmailFor(a.label);
@@ -390,8 +432,10 @@ export function registerGmailTools(server: McpServer) {
         requestBody: { id: args.draft_id, message: existing.message?.threadId ? { threadId: existing.message.threadId } : {} },
         media: { mimeType: "message/rfc822", body: raw },
       })).data;
-      await audit("gmail_update_draft", a.label, { draftId: d.id });
-      return ok({ account: a.label, draftId: d.id });
+      if (args.hold) await holdDraft(a.label, d.id!);
+      const report = attachmentReport(atts);
+      await audit("gmail_update_draft", a.label, { draftId: d.id, hold: args.hold, attachments: report });
+      return ok({ account: a.label, draftId: d.id, held: (await isHeld(a.label, d.id!)) || undefined, webLink: draftLink(a.email, d.message?.id), attachments: report });
     }),
   );
 
@@ -401,6 +445,7 @@ export function registerGmailTools(server: McpServer) {
     safe(async ({ account, draft_id }) => {
       const a = await resolveOne(account);
       await (await gmailFor(a.label)).users.drafts.delete({ userId: "me", id: draft_id });
+      await releaseDraft(a.label, draft_id);
       await audit("gmail_delete_draft", a.label, { draft_id });
       return ok({ account: a.label, deleted: draft_id });
     }),
@@ -410,12 +455,16 @@ export function registerGmailTools(server: McpServer) {
     "gmail_send_draft",
     {
       title: "Send Gmail draft",
-      description: "Send an existing draft. This is the only way to send new mail, replies or forwards to arbitrary recipients.",
+      description: "Send an existing draft. This is the only way to send new mail, replies or forwards to arbitrary recipients. Refuses drafts created with hold: true; those can only be sent by a person from Gmail.",
       inputSchema: { account: accountArg, draft_id: z.string() },
       annotations: SENDS,
     },
     safe(async ({ account, draft_id }) => {
       const a = await resolveOne(account);
+      if (await isHeld(a.label, draft_id)) {
+        await audit("gmail_send_draft_refused", a.label, { draft_id, reason: "held" });
+        throw new Error("This draft is on hold and can only be sent by a person from Gmail.");
+      }
       const gmail = await gmailFor(a.label);
       const draft = (await gmail.users.drafts.get({ userId: "me", id: draft_id, format: "metadata" })).data;
       const m = (await gmail.users.drafts.send({ userId: "me", requestBody: { id: draft_id } })).data;
@@ -437,10 +486,11 @@ export function registerGmailTools(server: McpServer) {
         cc: emailList.optional().describe("Extra Cc recipients"),
         include_quote: z.boolean().default(true),
         ...attachFields,
+        hold: holdArg,
       },
       annotations: WRITE,
     },
-    safe(async ({ account, message_id, body, reply_all, cc, include_quote, attachments: uploaded, attach_from }) => {
+    safe(async ({ account, message_id, body, reply_all, cc, include_quote, attachments: uploaded, attach_from, hold }) => {
       const a = await resolveOne(account);
       const gmail = await gmailFor(a.label);
       const m = (await gmail.users.messages.get({ userId: "me", id: message_id, format: "full" })).data;
@@ -467,8 +517,13 @@ export function registerGmailTools(server: McpServer) {
       const atts = await draftAttachments(gmail, uploaded, attach_from);
       const raw = buildMime({ from: a.email, to, cc: ccList, subject: /^re:/i.test(subject) ? subject : `Re: ${subject}`, text, inReplyTo: msgId, references: refs, attachments: atts });
       const d = await createDraft(gmail, raw, m.threadId ?? undefined);
-      await audit("gmail_reply", a.label, { draftId: d.id, inReplyTo: message_id, to, cc: ccList, attachments: atts.map((x) => x.filename) });
-      return ok({ account: a.label, draftId: d.id, messageId: d.message?.id, to, cc: ccList, attachments: atts.map((x) => x.filename), note: "Draft created. Use gmail_send_draft to send." });
+      if (hold) await holdDraft(a.label, d.id!);
+      const report = attachmentReport(atts);
+      await audit("gmail_reply", a.label, { draftId: d.id, inReplyTo: message_id, to, cc: ccList, hold, attachments: report });
+      return ok({
+        account: a.label, draftId: d.id, messageId: d.message?.id, to, cc: ccList, held: hold || undefined, webLink: draftLink(a.email, d.message?.id), attachments: report,
+        note: hold ? "Draft created and held: a person must send it from Gmail." : "Draft created. Use gmail_send_draft to send.",
+      });
     }),
   );
 
@@ -477,18 +532,81 @@ export function registerGmailTools(server: McpServer) {
     {
       title: "Draft Gmail forward",
       description: "Create a forward draft (inline, attachments included) to any recipient. Send it with gmail_send_draft. If the destination is on the deployer allowlist, forward_to_allowlist sends immediately instead.",
-      inputSchema: { account: accountArg, message_id: z.string(), to: emailList, note: z.string().optional() },
+      inputSchema: { account: accountArg, message_id: z.string(), to: emailList, note: z.string().optional(), hold: holdArg },
       annotations: WRITE,
     },
-    safe(async ({ account, message_id, to, note }) => {
+    safe(async ({ account, message_id, to, note, hold }) => {
       const a = await resolveOne(account);
       const gmail = await gmailFor(a.label);
       const f = await buildForward(gmail, a, message_id, to, note);
       const d = await createDraft(gmail, f.raw);
-      await audit("gmail_forward_draft", a.label, { draftId: d.id, message_id, to });
-      return ok({ account: a.label, draftId: d.id, subject: f.subject, attachments: f.attachmentCount, note: "Draft created. Use gmail_send_draft to send." });
+      if (hold) await holdDraft(a.label, d.id!);
+      await audit("gmail_forward_draft", a.label, { draftId: d.id, message_id, to, hold });
+      return ok({
+        account: a.label, draftId: d.id, subject: f.subject, attachments: f.attachmentCount, held: hold || undefined, webLink: draftLink(a.email, d.message?.id),
+        note: hold ? "Draft created and held: a person must send it from Gmail." : "Draft created. Use gmail_send_draft to send.",
+      });
     }),
   );
+
+  // Optional: server-to-server export to hosts the deployer allows, so large files never pass through the client.
+  if (transferEnabled()) {
+    const putUrlArg = z.string().describe(`https upload URL (PUT). Allowed hosts: ${config.fileTransferHosts.join(", ")}`);
+    server.registerTool(
+      "gmail_export_attachments",
+      {
+        title: "Export Gmail attachments to URLs",
+        description: "Copy attachments straight from Gmail to upload URLs (HTTP PUT), server to server, so the bytes never pass through the client. Returns each file's name, size and SHA-256. Inline parts (marked inline in read results) are usually signature images.",
+        inputSchema: {
+          account: accountArg,
+          message_id: z.string(),
+          targets: z.array(z.object({ attachment_id: z.string().describe("Attachment ID or filename"), put_url: putUrlArg })).min(1).max(25),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      safe(async ({ account, message_id, targets }) => {
+        targets.forEach((t) => checkUrl(t.put_url));
+        const a = await resolveOne(account);
+        const gmail = await gmailFor(a.label);
+        const m = (await gmail.users.messages.get({ userId: "me", id: message_id, format: "full" })).data;
+        const all = attachments(m.payload);
+        const results = [];
+        for (const t of targets) {
+          const meta = all.find((x) => x.attachmentId === t.attachment_id || x.filename === t.attachment_id) ?? (all.length === 1 ? all[0] : undefined);
+          try {
+            if (!meta) throw new Error("No such attachment on this message");
+            const data = Buffer.from((await gmail.users.messages.attachments.get({ userId: "me", messageId: message_id, id: meta.attachmentId })).data.data ?? "", "base64url");
+            await putFile(t.put_url, data, meta.mimeType);
+            results.push({ attachment_id: t.attachment_id, filename: meta.filename, size_bytes: data.length, sha256: sha256(data), status: "exported" });
+          } catch (e: any) {
+            results.push({ attachment_id: t.attachment_id, filename: meta?.filename, status: "failed", error: e?.message ?? String(e) });
+          }
+        }
+        await audit("gmail_export_attachments", a.label, { message_id, results });
+        return ok({ account: a.label, message_id, results });
+      }),
+    );
+
+    server.registerTool(
+      "gmail_export_message",
+      {
+        title: "Export Gmail message as .eml",
+        description: "Copy the whole original message (headers, body and attachments) as a .eml file straight to an upload URL (HTTP PUT), server to server. Returns its size and SHA-256.",
+        inputSchema: { account: accountArg, message_id: z.string(), put_url: putUrlArg },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      safe(async ({ account, message_id, put_url }) => {
+        checkUrl(put_url);
+        const a = await resolveOne(account);
+        const m = (await (await gmailFor(a.label)).users.messages.get({ userId: "me", id: message_id, format: "raw" })).data;
+        const data = Buffer.from(m.raw ?? "", "base64url");
+        await putFile(put_url, data, "message/rfc822");
+        const result = { message_id, size_bytes: data.length, sha256: sha256(data), status: "exported" };
+        await audit("gmail_export_message", a.label, result);
+        return ok({ account: a.label, ...result });
+      }),
+    );
+  }
 
   // Optional: immediate forwarding to a fixed allowlist (e.g. an agent's inbox), so it can be auto-approved safely.
   if (!config.forwardAllowlist.length) return;
@@ -524,6 +642,37 @@ export function registerGmailTools(server: McpServer) {
       }
       await audit("forward_to_allowlist", a.label, { to: dest, results });
       return ok({ account: a.label, to: dest, results });
+    }),
+  );
+
+  server.registerTool(
+    "send_to_allowlist",
+    {
+      title: "Send to allowlisted address",
+      description: `Immediately send a new plain-text email to an allowlisted address, with no draft step. Allowed recipients: ${config.forwardAllowlist.join(", ")}. Refuses any other recipient; use gmail_create_draft for everyone else.`,
+      inputSchema: {
+        account: accountArg,
+        to: z.string().describe(`Recipient; must be one of ${config.forwardAllowlist.join(", ")}`),
+        subject: z.string(),
+        body: z.string().describe("Plain text. One line per paragraph; do not hard-wrap lines."),
+        headers: z.record(z.string(), z.string()).optional().describe('Optional custom headers whose names start with "X-", e.g. a reference id to match the reply later'),
+      },
+      annotations: SENDS,
+    },
+    safe(async ({ account, to, subject, body, headers }) => {
+      const dest = to.trim().toLowerCase();
+      if (!config.forwardAllowlist.includes(dest)) {
+        throw new Error(`Recipient ${to} is not allowlisted. Allowed: ${config.forwardAllowlist.join(", ")}. Use gmail_create_draft for other recipients.`);
+      }
+      for (const [k, v] of Object.entries(headers ?? {})) {
+        if (!/^X-[A-Za-z0-9-]+$/.test(k)) throw new Error(`Header ${k} is not allowed; only X- headers can be set`);
+        if (/[\r\n]/.test(v)) throw new Error(`Header ${k} contains a line break`);
+      }
+      if (/[\r\n]/.test(subject)) throw new Error("Subject contains a line break");
+      const a = await resolveOne(account);
+      const sent = await send(await gmailFor(a.label), buildMime({ from: a.email, to: [dest], subject, text: unwrap(body), extraHeaders: headers }));
+      await audit("send_to_allowlist", a.label, { to: dest, subject, headers, messageId: sent.id });
+      return ok({ account: a.label, to: dest, sent: true, messageId: sent.id, threadId: sent.threadId });
     }),
   );
 }

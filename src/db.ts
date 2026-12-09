@@ -71,6 +71,13 @@ export async function migrate() {
       data bytea, -- null until the PUT arrives
       expires_at timestamptz not null
     );
+    -- Drafts that gmail_send_draft must refuse to send (hold: true).
+    create table if not exists held_drafts (
+      account text not null,
+      draft_id text not null,
+      created_at timestamptz not null default now(),
+      primary key (account, draft_id)
+    );
   `);
 }
 

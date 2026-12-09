@@ -143,3 +143,50 @@ test("officeText extracts Word, Excel and PowerPoint text, recognising them by c
   assert.equal(officeText(Buffer.from("PK\x03\x04junk", "binary"), "application/zip"), undefined, "non-Office zip is left alone");
   assert.throws(() => officeText(Buffer.from("not a zip"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), /Not a valid Office file/);
 });
+
+test("pdfText extracts a PDF's text page by page", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { pdfText, isPdf } = await import("../src/pdf.js");
+  const buf = readFileSync(new URL("./fixtures/sample.pdf", import.meta.url));
+  assert.ok(isPdf(buf, "application/octet-stream"), "recognised by content");
+  const r = await pdfText(buf);
+  assert.equal(r.pages, 1);
+  assert.match(r.text, /--- Page 1 ---\nQuote total 1,234\.00/);
+});
+
+test("authResults trusts only Gmail's own Authentication-Results header", async () => {
+  const { authResults } = await import("../src/mime.js");
+  const msg = (headers: { name: string; value: string }[]) => ({ payload: { headers: [{ name: "From", value: "Pat <Pat@Example.com>" }, ...headers] } });
+  assert.deepEqual(
+    authResults(msg([{ name: "Authentication-Results", value: "mx.google.com; dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=pat@example.com; dmarc=pass (p=REJECT) header.from=example.com" }])),
+    { from_address: "pat@example.com", spf: "pass", dkim: "pass", dmarc: "pass" },
+  );
+  assert.equal(authResults(msg([{ name: "Authentication-Results", value: "evil.example; dmarc=pass" }])), undefined, "sender-written copy ignored");
+  assert.equal(authResults(msg([])), undefined);
+  assert.equal(authResults(msg([{ name: "Authentication-Results", value: "mx.google.com; spf=softfail" }]))!.dmarc, "none");
+});
+
+test("attachments marks inline parts such as signature images", async () => {
+  const { attachments } = await import("../src/mime.js");
+  const list = attachments({
+    parts: [
+      { filename: "image001.png", mimeType: "image/png", headers: [{ name: "Content-Disposition", value: "inline; filename=image001.png" }], body: { attachmentId: "a", size: 1 } },
+      { filename: "quote.pdf", mimeType: "application/pdf", headers: [{ name: "Content-Disposition", value: "attachment; filename=quote.pdf" }], body: { attachmentId: "b", size: 2 } },
+    ],
+  });
+  assert.deepEqual(list.map((a) => [a.filename, a.inline]), [["image001.png", true], ["quote.pdf", undefined]]);
+});
+
+test("buildMime adds extra headers", () => {
+  assert.match(buildMime({ to: ["a@example.com"], subject: "s", text: "t", extraHeaders: { "X-Ref": "abc" } }), /\r\nX-Ref: abc\r\n/);
+});
+
+test("checkUrl allows only https on listed hosts", async () => {
+  const { checkUrl } = await import("../src/transfer.js");
+  assert.equal(checkUrl("https://files.example.com/a/b.pdf?sig=1").hostname, "files.example.com");
+  assert.throws(() => checkUrl("http://files.example.com/x"), /Only https/);
+  assert.throws(() => checkUrl("https://files.example.com.evil.example/x"), /not in FILE_TRANSFER_HOSTS/);
+  assert.throws(() => checkUrl("https://169.254.169.254/latest"), /not in FILE_TRANSFER_HOSTS/);
+  assert.throws(() => checkUrl("https://u:p@files.example.com/x"), /credentials/);
+  assert.throws(() => checkUrl("not a url"), /Not a valid URL/);
+});
