@@ -139,15 +139,13 @@ export function buildMime(o: {
   }
   h.push("MIME-Version: 1.0");
 
+  // Always send an HTML alternative. A text/plain-only draft opens in Gmail's plain text compose
+  // mode, which hard-wraps every line at ~72 columns when a person sends it from the Gmail UI.
+  const html = o.html ?? textToHtml(o.text);
   const textPart = `Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(o.text).toString("base64"))}`;
-  let body: string;
-  if (o.html) {
-    const b = boundary();
-    const htmlPart = `Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(o.html).toString("base64"))}`;
-    body = `Content-Type: multipart/alternative; boundary="${b}"\r\n\r\n--${b}\r\n${textPart}\r\n--${b}\r\n${htmlPart}\r\n--${b}--`;
-  } else {
-    body = textPart;
-  }
+  const b = boundary();
+  const htmlPart = `Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(html).toString("base64"))}`;
+  let body = `Content-Type: multipart/alternative; boundary="${b}"\r\n\r\n--${b}\r\n${textPart}\r\n--${b}\r\n${htmlPart}\r\n--${b}--`;
 
   if (o.attachments?.length) {
     const b = boundary();
@@ -190,3 +188,39 @@ export const isTextMime = (mimeType: string) =>
   /^(text\/.+|application\/(json|xml|csv|x-ndjson|javascript|x-yaml|yaml)|[\w.-]+\/[\w.-]+\+(json|xml))$/i.test(mimeType.split(";")[0].trim());
 
 export const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const QUOTE_STYLE = "margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex";
+
+/**
+ * HTML version of a plain-text body: blank lines separate paragraphs, single line breaks become
+ * <br>, and runs of "> " quoted lines become a blockquote. Lines are not wrapped, so the reader's
+ * window reflows them.
+ */
+export function textToHtml(text: string): string {
+  const render = (lines: string[]): string => {
+    const out: string[] = [];
+    let para: string[] = [];
+    const flush = () => {
+      if (para.length) out.push(`<div>${para.map(escapeHtml).join("<br>")}</div>`);
+      para = [];
+    };
+    for (let i = 0; i < lines.length; i++) {
+      if (/^>/.test(lines[i])) {
+        flush();
+        const quoted: string[] = [];
+        while (i < lines.length && /^>/.test(lines[i])) quoted.push(lines[i++].replace(/^> ?/, ""));
+        i--;
+        out.push(`<blockquote style="${QUOTE_STYLE}">${render(quoted)}</blockquote>`);
+      } else if (lines[i].trim() === "") {
+        flush();
+        if (out.length) out.push("<br>");
+      } else {
+        para.push(lines[i]);
+      }
+    }
+    flush();
+    while (out.at(-1) === "<br>") out.pop();
+    return out.join("");
+  };
+  return `<div dir="auto">${render(text.replace(/\r\n?/g, "\n").split("\n"))}</div>`;
+}
