@@ -395,7 +395,7 @@ export function registerGmailTools(server: McpServer) {
     bcc: emailList.optional(),
     subject: z.string(),
     body: z.string().describe("Plain text body. One line per paragraph; do not hard-wrap lines."),
-    html_body: z.string().optional().describe("Optional HTML version"),
+    html_body: z.string().optional().describe("Optional HTML version; generated from body when omitted"),
     ...attachFields,
   };
 

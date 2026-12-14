@@ -2,7 +2,7 @@ import "./env.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-const { buildMime, htmlToText, summarise, unwrap, MAX_BODY, isTextMime } = await import("../src/mime.js");
+const { buildMime, htmlToText, summarise, unwrap, MAX_BODY, isTextMime, textToHtml } = await import("../src/mime.js");
 const { cleanDescription } = await import("../src/tools/calendar.js");
 const { encrypt, decrypt } = await import("../src/crypto.js");
 
@@ -209,4 +209,25 @@ test("buildMime rejects line breaks and non-X- names in extra headers", () => {
   const base = { to: ["a@example.com"], subject: "s", text: "t" };
   assert.throws(() => buildMime({ ...base, extraHeaders: { "X-Ref": "a\r\nBcc: x@evil.example" } }), /line breaks/);
   assert.throws(() => buildMime({ ...base, extraHeaders: { Bcc: "x@evil.example" } }), /only X- headers/);
+});
+
+test("buildMime adds an HTML part to a plain-text body so Gmail does not hard-wrap it on send", () => {
+  const long = "This sentence is long enough that a plain text compose window would wrap it well before the end of the line.";
+  const raw = buildMime({ to: ["a@example.com"], subject: "Hi", text: `Hello,\n\n${long}\n\nThanks\nSam` });
+  assert.match(raw, /multipart\/alternative/);
+  assert.match(raw, /Content-Type: text\/plain/);
+  assert.match(raw, /Content-Type: text\/html/);
+  const html = textToHtml(`Hello,\n\n${long}\n\nThanks\nSam`);
+  assert.ok(raw.includes(Buffer.from(html).toString("base64").slice(0, 76)));
+  assert.equal(html, `<div dir="auto"><div>Hello,</div><br><div>${long}</div><br><div>Thanks<br>Sam</div></div>`);
+});
+
+test("textToHtml escapes markup and turns quoted lines into a blockquote", () => {
+  const html = textToHtml("Yes <b>&</b>\r\n\r\nOn Mon, A wrote:\r\n> first\r\n>\r\n> > older");
+  assert.equal(
+    html,
+    '<div dir="auto"><div>Yes &lt;b&gt;&amp;&lt;/b&gt;</div><br><div>On Mon, A wrote:</div>' +
+      '<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex"><div>first</div><br>' +
+      '<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex"><div>older</div></blockquote></blockquote></div>',
+  );
 });

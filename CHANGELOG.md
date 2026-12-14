@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1
+
+### Fixed
+- Drafts, replies and forwards built from a plain-text body now carry an HTML part too. A text/plain-only draft opened in Gmail's plain text compose mode, which hard-wrapped every line at about 72 columns when a person sent it from Gmail (held drafts in particular). The HTML is generated from `body` when `html_body` is omitted: blank lines separate paragraphs, single line breaks become `<br>`, and quoted lines become a blockquote.
+
 ## 1.4.0
 
 ### Added
